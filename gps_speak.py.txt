@@ -1,0 +1,252 @@
+import time
+import serial
+import subprocess
+
+
+GPS_PORT = "/dev/serial0"
+BAUD = 9600
+
+LIMIT_SPEED = 4.0
+
+START_SCORE = 100.0
+
+INTERVAL = 10
+
+PENALTY_FACTOR = 0.5
+SAFEZONE_PENALTY = 1.0
+
+
+SAFE_LAT_MIN = 36.582590
+SAFE_LAT_MAX = 38.6600
+SAFE_LON_MIN = 126.011108
+SAFE_LON_MAX = 128.0500
+
+
+score = START_SCORE
+
+last_zone_voice = 0
+last_speed_voice = 0
+last_score_update = 0
+
+
+def speak(text):
+
+    cmd = (
+        f'espeak-ng '
+        f'-v mb/mb-us1 '
+        f'-s 150 '
+        f'-a 180 '
+        f'"{text}" '
+        f'| ffmpeg -loglevel quiet '
+        f'-i - '
+        f'-filter:a "volume=2.0" '
+        f'-f wav - '
+        f'| aplay'
+    )
+
+    subprocess.Popen(
+        cmd,
+        shell=True
+    )
+
+
+def nmea_to_decimal(value, direction):
+
+    raw = float(value)
+
+    degree = int(raw / 100)
+
+    minute = raw - degree * 100
+
+    decimal = degree + minute / 60
+
+    if direction in ["S", "W"]:
+        decimal *= -1
+
+    return decimal
+
+
+def parse_gps(line):
+
+    try:
+
+        if (
+            line.startswith("$GPRMC")
+            or
+            line.startswith("$GNRMC")
+        ):
+
+            p = line.split(",")
+
+            if p[2] != "A":
+                return None
+
+            lat = nmea_to_decimal(
+                p[3],
+                p[4]
+            )
+
+            lon = nmea_to_decimal(
+                p[5],
+                p[6]
+            )
+
+            speed = (
+                float(p[7])
+                if p[7]
+                else 0
+            ) * 1.852
+
+            return (
+                lat,
+                lon,
+                speed
+            )
+
+    except:
+        pass
+
+    return None
+
+
+def is_safe_zone(lat, lon):
+
+    return (
+
+        SAFE_LAT_MIN
+        <= lat
+        <= SAFE_LAT_MAX
+
+        and
+
+        SAFE_LON_MIN
+        <= lon
+        <= SAFE_LON_MAX
+    )
+
+
+def process_speed(speed, safe):
+
+    global score
+    global last_score_update
+    global last_speed_voice
+
+    now = time.time()
+
+    if speed >= LIMIT_SPEED:
+
+        if now - last_speed_voice > 10:
+
+            speak(
+                "속도를 줄여주세요"
+            )
+
+            last_speed_voice = now
+
+        if now - last_score_update >= INTERVAL:
+
+            if safe:
+
+                score -= SAFEZONE_PENALTY
+
+            else:
+
+                score -= PENALTY_FACTOR
+
+            if score < 0:
+                score = 0
+
+            last_score_update = now
+
+
+def process_zone(safe):
+
+    global last_zone_voice
+
+    now = time.time()
+
+    if safe:
+
+        if now - last_zone_voice > 20:
+
+            speak(
+                "어린이 보호구역 진입했습니다. 속도를 줄여주세요"
+            )
+
+            last_zone_voice = now
+
+
+def main():
+
+    ser = serial.Serial(
+        GPS_PORT,
+        BAUD,
+        timeout=1
+    )
+
+    print("Safety Score Start")
+
+    try:
+
+        while True:
+
+            line = (
+                ser.readline()
+                .decode(
+                    "utf-8",
+                    errors="ignore"
+                )
+                .strip()
+            )
+
+            data = parse_gps(line)
+
+            if data is None:
+
+                print(
+                    "Waiting GPS"
+                )
+
+                continue
+
+            lat, lon, speed = data
+
+            safe = is_safe_zone(
+                lat,
+                lon
+            )
+
+            process_zone(
+                safe
+            )
+
+            process_speed(
+                speed,
+                safe
+            )
+
+            print(
+                f"Speed:{speed:.1f} km/h | "
+                f"Zone:{'SAFE' if safe else 'NORMAL'} | "
+                f"Score:{score:.1f}"
+            )
+
+            time.sleep(
+                0.2
+            )
+
+    except KeyboardInterrupt:
+
+        pass
+
+    finally:
+
+        ser.close()
+
+        print(
+            "Stopped"
+        )
+
+
+if __name__ == "__main__":
+    main()

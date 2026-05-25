@@ -1,0 +1,93 @@
+from ultralytics import YOLO
+import cv2
+import time
+
+MODEL = "last.pt"
+HELMET = 0
+NO_HELMET = 1
+CONF = 0.6
+
+
+def run_helmet_check():
+    model = YOLO(MODEL)
+    cap = cv2.VideoCapture(0)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 320)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 240)
+
+    if not cap.isOpened():
+        print("카메라를 열 수 없습니다.")
+        return False
+
+    
+    pass_count = 0
+    frame_count = 0
+
+    while True:
+        ret, frame = cap.read()
+
+        if not ret:
+            break
+
+        frame_count += 1
+        if frame_count % 2 != 0:
+            continue
+        
+
+        h, w = frame.shape[:2]
+        results = model(frame, conf=CONF, imgsz=320, verbose=False)[0]
+
+        verdict = "NO DETECTION"
+        color = (200, 200, 200)
+        helmet_ok = False
+
+        if results.boxes is not None and len(results.boxes) > 0:
+            boxes = results.boxes
+            best_i = int(boxes.conf.argmax())
+            b = boxes[best_i]
+
+            cls = int(b.cls[0])
+            conf = float(b.conf[0])
+            x1, y1, x2, y2 = map(float, b.xyxy[0])
+
+            cy = (y1 + y2) / 2.0
+            head_zone = cy < h * 0.60
+
+            if cls == HELMET and head_zone:
+                verdict = f"HELMET: YES ({conf:.2f})"
+                color = (0, 255, 0)
+                helmet_ok = True
+            else:
+                verdict = f"HELMET: NO ({conf:.2f})"
+                color = (0, 0, 255)
+
+            cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), color, 2)
+
+        if helmet_ok:
+            pass_count += 1
+        else:
+            pass_count = 0
+         
+
+        cv2.putText(frame, verdict, (20, 50),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.0, color, 3)
+
+        cv2.putText(frame, "Helmet check: need stable detection", (20, 90),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+
+        cv2.putText(frame, "Q: Quit", (20, 130),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+
+        cv2.imshow("Helmet Check", frame)
+
+        if pass_count >= 5:
+            print("헬멧 착용 확인 PASS")
+            cap.release()
+            cv2.destroyAllWindows()
+            return True
+
+       
+
+        if cv2.waitKey(1) & 0xFF == ord("q"):
+            cap.release()
+            cv2.destroyAllWindows()
+            return False

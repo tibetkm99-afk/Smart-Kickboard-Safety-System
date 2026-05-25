@@ -1,0 +1,109 @@
+import RPi.GPIO as GPIO
+
+from nano_helmet_module import run_helmet_check
+from nano_face_alcohol import run_face_alcohol_check
+from nano_fsr import run_fsr_check
+from gps444 import run_gps_score
+
+
+RELAY_PIN = 16
+
+# relay_test.py에서 on 입력했을 때 켜졌으면 False
+# on 입력했는데 꺼지고 off에서 켜졌으면 True
+ACTIVE_LOW = True
+
+
+GPIO.setwarnings(False)
+GPIO.setmode(GPIO.BCM)
+GPIO.setup(RELAY_PIN, GPIO.OUT)
+
+
+def relay_on():
+    if ACTIVE_LOW:
+        GPIO.output(RELAY_PIN, GPIO.LOW)
+    else:
+        GPIO.output(RELAY_PIN, GPIO.HIGH)
+    print("RELAY ON - 시동 허가")
+
+
+def relay_off():
+    if ACTIVE_LOW:
+        GPIO.output(RELAY_PIN, GPIO.HIGH)
+    else:
+        GPIO.output(RELAY_PIN, GPIO.LOW)
+    print("RELAY OFF - 시동 차단")
+
+
+def main():
+    print("================================")
+    print(" Smart Kickboard Safety System ")
+    print("================================")
+
+    # 시작할 때는 무조건 시동 차단
+    relay_off()
+
+    # 1단계: 헬멧 검사
+    print("\n[1단계] 헬멧 착용 검사 시작")
+    helmet_pass = run_helmet_check()
+
+    if not helmet_pass:
+        relay_off()
+        print("\n최종 결과: FAIL")
+        print("사유: 헬멧 미착용 또는 감지 실패")
+        print("킥보드 사용 불가")
+        return
+
+    print("\n[1단계 완료] 헬멧 PASS")
+
+    # 2단계: 얼굴 + 알코올 검사
+    print("\n[2단계] 얼굴 확인 + 알코올 검사 시작")
+    face_alcohol_pass = run_face_alcohol_check()
+
+    if not face_alcohol_pass:
+        relay_off()
+        print("\n최종 결과: FAIL")
+        print("사유: 음주 감지 / 대리 측정 / 얼굴 불일치")
+        print("킥보드 사용 불가")
+        return
+
+    print("\n[2단계 완료] 얼굴 + 알코올 PASS")
+
+    # 3단계: FSR 탑승 감지
+    print("\n[3단계] FSR 탑승 감지 시작")
+    fsr_pass = run_fsr_check(check_time=5)
+
+    if not fsr_pass:
+        relay_off()
+        print("\n최종 결과: FAIL")
+        print("사유: 탑승자 없음 또는 2인 탑승 감지")
+        print("킥보드 사용 불가")
+        return
+
+    print("\n[3단계 완료] FSR PASS")
+
+    # 모든 조건 PASS 후 시동 허가
+    print("\n[최종 승인] 헬멧 + 얼굴/알코올 + FSR 모두 PASS")
+    relay_on()
+
+    # 4단계: GPS 주행 점수 측정
+    print("\n[4단계] GPS 주행 점수 측정 시작")
+    final_score = run_gps_score()
+
+    print("\n================================")
+    print("최종 결과: PASS")
+    print(f"최종 주행 점수: {final_score:.1f}")
+    print("킥보드 사용 종료")
+    print("================================")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+
+    except KeyboardInterrupt:
+        print("\n사용자 종료")
+
+    finally:
+        relay_off()
+        GPIO.cleanup()
+        print("GPIO cleaned")

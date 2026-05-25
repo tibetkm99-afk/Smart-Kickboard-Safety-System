@@ -1,0 +1,315 @@
+import cv2 as cv
+import mediapipe as mp
+import numpy as np
+import time
+
+import RPi.GPIO as GPIO
+import spidev
+import os
+print("=== 프로그램 시작 ===")
+# =====================
+# Face 설정
+# =====================
+mp_mesh = mp.solutions.face_mesh
+mp_drawing = mp.solutions.drawing_utils
+mp_styles = mp.solutions.drawing_styles
+
+USE_POINTS = [
+    10, 152,
+    33, 263,
+    133, 362,
+    1, 4,
+    61, 291,
+    13, 14,
+    234, 454
+]
+
+BEFORE_COUNTDOWN = 3
+AFTER_COUNTDOWN = 3
+THRESHOLD = 0.45
+
+# =====================
+# Alcohol 하드웨어 설정
+# =====================
+VIRTUAL_RELAY_PIN = 16
+BUZZER_PIN = 24
+
+
+GPIO.setwarnings(False)
+GPIO.setmode(GPIO.BCM)
+GPIO.setup([VIRTUAL_RELAY_PIN, BUZZER_PIN], GPIO.OUT)
+
+
+
+spi = spidev.SpiDev()
+spi.open(0, 0)
+spi.max_speed_hz = 1350000
+
+
+def ai_speak(text):
+    print(f"[음성]: {text}")
+    os.system(
+        f'pico2wave -l=ko-KR -w=/tmp/tts.wav "{text}" && '
+        f'aplay /tmp/tts.wav'
+    )
+
+BLOW_THRESHOLD = 380
+ALCOHOL_DETECT_THRESHOLD = 600
+
+ALCOHOL_CHANNEL = 6  # 압력센서가 CH0~CH5 사용하므로 알코올은 CH6 사용
+
+def read_adc_channel(channel):
+    adc = spi.xfer2([1, (8 + channel) << 4, 0])
+    return ((adc[1] & 3) << 8) + adc[2]
+
+def read_alcohol_value():
+    return read_adc_channel(ALCOHOL_CHANNEL)
+
+def run_alcohol_check():
+    ai_speak("알코올 테스트를 시작합니다.")
+
+    # 입김 감지 대기
+    while True:
+        alc_val = read_alcohol_value()
+        print(f"[ALC WAIT] 센서값: {alc_val}")
+
+        if alc_val > BLOW_THRESHOLD:
+            break
+
+        time.sleep(0.1)
+
+    ai_speak("측정을 시작합니다. 3초간 불어주세요.")
+
+    values = []
+    start = time.time()
+
+    while time.time() - start < 3.0:
+        alc_val = read_alcohol_value()
+        values.append(alc_val)
+        print(f"[ALC CHECK] 센서값: {alc_val}")
+        time.sleep(0.1)
+
+    avg_val = sum(values) / len(values)
+    max_val = max(values)
+
+    print(f"[ALC RESULT] 평균: {avg_val:.1f}, 최대: {max_val}")
+
+    if max_val > ALCOHOL_DETECT_THRESHOLD:
+        ai_speak("음주가 감지되어 주행을 차단합니다.")
+        GPIO.output(VIRTUAL_RELAY_PIN, False)
+        GPIO.output(BUZZER_PIN, True)
+        time.sleep(3)
+        GPIO.output(BUZZER_PIN, False)
+        return False
+
+    ai_speak("알코올 테스트 정상입니다.")
+    return True
+
+def get_face_feature(landmarks):
+    points = []
+
+    for idx in USE_POINTS:
+        lm = landmarks.landmark[idx]
+        points.append([lm.x, lm.y, lm.z])
+
+    points = np.array(points)
+    center = np.mean(points, axis=0)
+    points = points - center
+
+    scale = np.linalg.norm(points[2] - points[3])
+
+    if scale == 0:
+        return None
+
+    points = points / scale
+    return points.flatten()
+
+
+def compare_faces(feature1, feature2):
+    diff = np.linalg.norm(feature1 - feature2)
+    same = diff < THRESHOLD
+    return same, diff
+
+
+def run_face_alcohol_check():
+    print("=== run_face_alcohol_check 시작 ===")
+    mesh = mp_mesh.FaceMesh(
+        max_num_faces=1,
+        refine_landmarks=True,
+        min_detection_confidence=0.5,
+        min_tracking_confidence=0.5
+    )
+
+    cap = cv.VideoCapture(0)
+    print("=== 카메라 초기화 시도 ===")
+
+    if not cap.isOpened():
+        print("카메라를 열 수 없습니다.")
+        return False
+
+    before_feature = None
+    alcohol_checked = False
+
+    state = "READY"
+    state_start_time = time.time()
+    result_text = "Look at the camera"
+
+    def change_state(new_state):
+        nonlocal state, state_start_time
+        state = new_state
+        state_start_time = time.time()
+
+    try:
+        while True:
+            print(f"현재 상태: {state}")
+            ret, frame = cap.read()
+
+            if not ret:
+                print("프레임 획득 실패")
+                break
+
+            frame = cv.flip(frame, 1)
+            rgb = cv.cvtColor(frame, cv.COLOR_BGR2RGB)
+            res = mesh.process(rgb)
+
+            face_detected = False
+            current_feature = None
+
+            if res.multi_face_landmarks:
+                face_detected = True
+                landmarks = res.multi_face_landmarks[0]
+
+                mp_drawing.draw_landmarks(
+                    image=frame,
+                    landmark_list=landmarks,
+                    connections=mp_mesh.FACEMESH_CONTOURS,
+                    landmark_drawing_spec=None,
+                    connection_drawing_spec=mp_styles.get_default_face_mesh_contours_style()
+                )
+
+                current_feature = get_face_feature(landmarks)
+
+            elapsed = time.time() - state_start_time
+
+            if state == "READY":
+                result_text = "Face detection waiting..."
+
+                if face_detected and current_feature is not None:
+                    change_state("BEFORE_COUNTDOWN")
+
+            elif state == "BEFORE_COUNTDOWN":
+                remain = BEFORE_COUNTDOWN - int(elapsed)
+                result_text = f"Before face capture in {remain}"
+
+                if not face_detected:
+                    change_state("READY")
+
+                elif elapsed >= BEFORE_COUNTDOWN:
+                    before_feature = current_feature
+                    print("알콜 테스트 전 얼굴 저장 완료")
+                    ai_speak("얼굴 확인 완료. 알코올 테스트를 진행합니다.")
+                    change_state("ALCOHOL_TEST")
+
+            elif state == "ALCOHOL_TEST":
+                result_text = "Alcohol test running..."
+                cv.putText(frame, result_text, (20, 50),
+                           cv.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+                cv.imshow("Face + Alcohol Check", frame)
+                cv.waitKey(1)
+
+                cap.release()
+                cv.destroyWindow("Face + Alcohol Check")
+
+                alcohol_checked = run_alcohol_check()
+
+                cap = cv.VideoCapture(0)
+
+                if not cap.isOpened():
+                    print("카메라를 다시 열 수 없습니다.")
+                    return False
+
+                if alcohol_checked:
+                    print("알콜 테스트 PASS")
+                    ai_speak("다시 카메라를 봐주세요.")
+                    change_state("AFTER_COUNTDOWN")
+                else:
+                    print("알콜 테스트 FAIL")
+                    return False
+
+            elif state == "AFTER_COUNTDOWN":
+                remain = AFTER_COUNTDOWN - int(elapsed)
+                result_text = f"After face capture in {remain}"
+
+                if not face_detected:
+                    result_text = "Face lost. Try again"
+                    change_state("READY")
+
+                elif elapsed >= AFTER_COUNTDOWN:
+                    if before_feature is not None and current_feature is not None:
+                        same, diff = compare_faces(before_feature, current_feature)
+
+                        if same:
+                            result_text = f"SAME PERSON - FINAL PASS / diff={diff:.3f}"
+                            print(f"최종 PASS / 동일 인물 / diff={diff:.3f}")
+                            ai_speak("동일 인물 확인 완료. 최종 승인되었습니다.")
+
+                            
+                            GPIO.output(VIRTUAL_RELAY_PIN, True)
+
+                            cv.putText(frame, result_text, (20, 50),
+                                       cv.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2)
+                            cv.imshow("Face + Alcohol Check", frame)
+                            cv.waitKey(1000)
+                            return True
+
+                        else:
+                            result_text = f"DIFFERENT PERSON - FAIL / diff={diff:.3f}"
+                            print(f"최종 FAIL / 다른 인물 / diff={diff:.3f}")
+                            ai_speak("알코올 테스트 전후 인물이 다릅니다. 주행을 차단합니다.")
+
+                            
+                            GPIO.output(VIRTUAL_RELAY_PIN, False)
+
+                            cv.putText(frame, result_text, (20, 50),
+                                       cv.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+                            cv.imshow("Face + Alcohol Check", frame)
+                            cv.waitKey(1000)
+                            return False
+
+                    else:
+                        result_text = "Face data error"
+                        change_state("READY")
+
+            cv.putText(frame, result_text, (20, 50),
+                       cv.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+
+            cv.putText(frame, f"STATE: {state}", (20, 90),
+                       cv.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+
+            cv.putText(frame, "Q: Quit", (20, 130),
+                       cv.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+
+            cv.imshow("Face + Alcohol Check", frame)
+
+            if cv.waitKey(5) & 0xFF == ord("q"):
+                return False
+
+    finally:
+        cap.release()
+        cv.destroyAllWindows()
+        mesh.close()
+        GPIO.output(BUZZER_PIN, False)
+
+
+if __name__ == "__main__":
+    try:
+        result = run_face_alcohol_check()
+        print("FINAL RESULT:", result)
+
+    except KeyboardInterrupt:
+        print("사용자 종료")
+
+    finally:
+        pass
+        GPIO.cleanup()
+        spi.close()
